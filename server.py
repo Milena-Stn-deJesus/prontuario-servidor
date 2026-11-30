@@ -15,7 +15,7 @@ O QUE ESSE ARQUIVO FAZ:
                                         registradas são imutáveis no servidor, não só na tela
     GET  /api/inscricoes/disponibilidade -> PÚBLICA: {aberta, formulario_url (só se aberta)}; sem cache
     GET  /api/inscricoes/configuracao    -> estado da Gestão de Inscrições (somente técnico)
-    PUT  /api/inscricoes/configuracao    -> abre/encerra as inscrições {aberta: true|false} (somente técnico, auditado)
+    PUT  /api/inscricoes/configuracao    -> abre/encerra as inscrições {aberta: true|false, data_encerramento?: "AAAA-MM-DD"|null} (somente técnico, auditado; a data é só informativa)
     GET  /api/inscricoes            -> DESCONTINUADA (410): inscrição e triagem são feitas fora do sistema
     POST /api/inscricoes            -> DESCONTINUADA (410)
     PUT  /api/inscricoes/<INS-...>  -> DESCONTINUADA (410); os dados antigos seguem no banco
@@ -982,12 +982,27 @@ def _estado_inscricoes():
     """Devolve o documento de configuração (ou o padrão 'aberta'). Pode levantar PyMongoError."""
     doc = configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID})
     if not doc:
-        return {"aberta": True, "alterado_em": None, "alterado_por": None}
+        return {"aberta": True, "alterado_em": None, "alterado_por": None, "data_encerramento": None}
     return {
         "aberta": bool(doc.get("aberta", True)),
         "alterado_em": doc.get("alterado_em"),
         "alterado_por": doc.get("alterado_por"),
+        # Informativa (não fecha nada sozinha). Configurações antigas não têm o campo = sem data.
+        "data_encerramento": doc.get("data_encerramento") or None,
     }
+
+
+def _data_encerramento_valida(v):
+    """'YYYY-MM-DD' real, ou vazio/None (= sem data). Devolve (ok, valor_normalizado)."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return True, None
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v.strip()):
+        return False, None
+    try:
+        _dt.datetime.strptime(v.strip(), "%Y-%m-%d")
+    except ValueError:
+        return False, None
+    return True, v.strip()
 
 
 def _registrar_auditoria(sessao, acao, caso_id=None, resultado="sucesso", detalhe=None):
@@ -2181,6 +2196,8 @@ class Handler(BaseHTTPRequestHandler):
             resp = {"aberta": est["aberta"]}
             if est["aberta"]:
                 resp["formulario_url"] = FORMULARIO_INSCRICAO_URL
+                if est.get("data_encerramento"):
+                    resp["data_encerramento"] = est["data_encerramento"]
             self._send_json(resp, extra_headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
             return
 
@@ -3451,10 +3468,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "informe 'aberta' como verdadeiro ou falso")
                 return
             nova = body["aberta"]
+            tem_data = "data_encerramento" in body
+            if tem_data:
+                data_ok, nova_data = _data_encerramento_valida(body.get("data_encerramento"))
+                if not data_ok:
+                    self._send_error_json(400, "data de encerramento inválida (use AAAA-MM-DD)")
+                    return
             try:
                 atual = _estado_inscricoes()
-                if atual["aberta"] != nova or configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID}) is None:
+                existe = configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID}) is not None
+                if tem_data and existe and atual["aberta"] == nova:
+                    # só a data mudou: não altera o estado nem "última alteração"
+                    configuracoes_col.update_one({"_id": CONFIG_INSCRICOES_ID}, {"$set": {"data_encerramento": nova_data}})
+                elif atual["aberta"] != nova or not existe:
                     doc = {"aberta": nova, "alterado_em": _agora_br(), "alterado_por": sessao.get("nome") or sessao.get("email")}
+                    if tem_data:
+                        doc["data_encerramento"] = nova_data
                     if configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID}) is None:
                         configuracoes_col.insert_one(dict(doc, _id=CONFIG_INSCRICOES_ID))
                     else:

@@ -3307,6 +3307,7 @@ body.subpage .nav:not(.scrolled){background:rgba(19,55,42,.92);backdrop-filter:b
                   <span class="eq-insc-trilho" aria-hidden="true"></span><span>Disponibilizar inscrições</span>
                 </button>
               </div>
+              <div class="eq-field"><label for="eq-insc-data">Data de encerramento das inscrições</label><input type="date" class="eq-input" id="eq-insc-data" disabled></div>
               <p class="eq-insc-msg" id="eq-insc-msg" role="status" aria-live="polite"></p>
               <p class="eq-insc-expl">Com as inscrições abertas, a Home exibe o comunicado de período de inscrições e a página de inscrição dá acesso ao formulário. Encerradas, o comunicado deixa de aparecer na Home e a página de inscrição informa que o período está encerrado.</p>
               <p class="eq-insc-nota">Para interromper completamente o recebimento de respostas, encerre também as inscrições no Google Forms.</p>
@@ -3924,6 +3925,11 @@ window.carregarInscricoes = function(){
 /* Comunicado na Home: o elemento só existe enquanto o servidor confirma "abertas". Encerradas, falha ou resposta
    inesperada = nenhum elemento (a Home fica exatamente como era, sem espaço vazio e sem aviso de encerramento). */
 var _homeInscSeq = 0;
+/* "AAAA-MM-DD" -> " Inscreva-se até DD/MM/AAAA." (só informativo; sem data válida = nada) */
+function textoDataInsc(d){
+  const m = d && typeof d.data_encerramento === 'string' && d.data_encerramento.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? ' Inscreva-se até ' + m[3] + '/' + m[2] + '/' + m[1] + '.' : '';
+}
 function removerComunicadoHome(){ const e = document.getElementById('home-insc'); if(e) e.remove(); }
 window.carregarComunicadoHome = function(){
   const pagina = document.getElementById('page-home');
@@ -3938,7 +3944,7 @@ window.carregarComunicadoHome = function(){
     sec.innerHTML = '<div class="wrap"><span class="home-insc-ic" aria-hidden="true"><svg><use href="#i-cal"/></svg></span>'
       + '<div class="home-insc-txt"><span class="home-insc-rot">PERÍODO DE INSCRIÇÕES ABERTO</span>'
       + '<h2 class="home-insc-tit">Dê o primeiro passo para o seu cuidado.</h2>'
-      + '<p class="home-insc-desc">Estão abertas as inscrições para atendimento psicológico no Serviço-Escola de Psicologia.</p></div>'
+      + '<p class="home-insc-desc">Estão abertas as inscrições para atendimento psicológico no Serviço-Escola de Psicologia.' + textoDataInsc(d) + '</p></div>'
       + '<a href="#inscricao" class="home-insc-btn">Inscreva-se<svg aria-hidden="true"><use href="#i-arrow"/></svg></a></div>';
     /* o botão leva direto ao quadro de acesso ao formulário (a rota só rola até lá uma vez, quando este botão foi o gatilho) */
     sec.querySelector('.home-insc-btn').addEventListener('click', function(){ window._irAoQuadroInscricao = true; });
@@ -7156,6 +7162,8 @@ route();
     document.getElementById('eq-insc-dot').classList.toggle('on', ab);
     document.getElementById('eq-insc-status').textContent = ab ? 'Inscrições abertas' : 'Inscrições encerradas';
     document.getElementById('eq-insc-compl').textContent = ab ? 'O formulário de inscrição está disponível na página pública.' : 'O acesso ao formulário de inscrição está temporariamente indisponível na página pública.';
+    const dt = document.getElementById('eq-insc-data');
+    if(dt){ dt.value = est.data_encerramento || ''; dt.disabled = false; }
     const meta = document.getElementById('eq-insc-meta');
     if(est.alterado_em){ meta.hidden = false; meta.textContent = 'Última alteração: ' + est.alterado_em + (est.alterado_por ? ' — ' + est.alterado_por : ''); } else { meta.hidden = true; }
   }
@@ -7168,6 +7176,12 @@ route();
       document.getElementById('eq-insc-compl').textContent = 'Atualize a página para tentar novamente.';
     });
   }
+  function inscCorpo(abrir){
+    const dt = document.getElementById('eq-insc-data');
+    const c = {aberta: abrir};
+    if(dt) c.data_encerramento = dt.value || null;
+    return c;
+  }
   function inscPedirTroca(){
     if(!inscEstado) return;
     const abrir = inscEstado.aberta !== true;
@@ -7175,7 +7189,7 @@ route();
       ? 'Ao confirmar, o acesso ao formulário de inscrição será disponibilizado na página pública do Serviço-Escola.'
       : 'Ao confirmar, o acesso ao formulário será temporariamente indisponibilizado na página pública. As inscrições e os registros existentes não serão alterados.';
     mdlAbrir(abrir ? 'Abrir inscrições?' : 'Encerrar inscrições?', '<form novalidate><p>'+esc(msg)+'</p>'+mdlRodape(abrir ? 'Abrir inscrições' : 'Encerrar inscrições')+'</form>', function(){
-      mdlEnviar(_apiFetch('/api/inscricoes/configuracao', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({aberta: abrir})}), function(est){
+      mdlEnviar(_apiFetch('/api/inscricoes/configuracao', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(inscCorpo(abrir))}), function(est){
         inscPintar(est);
         mdlFechar();
         inscMsg(est.aberta ? 'Inscrições abertas com sucesso.' : 'Inscrições encerradas com sucesso.', 'ok');
@@ -7186,6 +7200,14 @@ route();
   (function(){
     const sw = document.getElementById('eq-insc-sw');
     if(sw) sw.addEventListener('click', function(){ inscMsg(''); inscPedirTroca(); });
+    const dt = document.getElementById('eq-insc-data');
+    if(dt) dt.addEventListener('change', function(){
+      if(!inscEstado) return;
+      dt.disabled = true; inscMsg('');
+      _apiFetch('/api/inscricoes/configuracao', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(inscCorpo(inscEstado.aberta === true))})
+        .then(function(est){ inscPintar(est); inscMsg('Data de encerramento salva.', 'ok'); setTimeout(function(){ inscMsg(''); }, 6000); })
+        .catch(function(err){ dt.disabled = false; inscMsg(erroTexto(err), 'erro'); });
+    });
   })();
 
   /* ----- Página Alocação de Pacientes ----- */
