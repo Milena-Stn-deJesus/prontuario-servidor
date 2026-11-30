@@ -15,7 +15,7 @@ O QUE ESSE ARQUIVO FAZ:
                                         registradas são imutáveis no servidor, não só na tela
     GET  /api/inscricoes/disponibilidade -> PÚBLICA: {aberta, formulario_url (só se aberta)}; sem cache
     GET  /api/inscricoes/configuracao    -> estado da Gestão de Inscrições (somente técnico)
-    PUT  /api/inscricoes/configuracao    -> abre/encerra as inscrições {aberta: true|false, data_encerramento?: "AAAA-MM-DD"|null} (somente técnico, auditado; a data é só informativa)
+    PUT  /api/inscricoes/configuracao    -> abre/encerra as inscrições {aberta: true|false, data_encerramento?: "AAAA-MM-DD"|null} (somente técnico, auditado). Com a data passada (a partir de 00h00 do dia seguinte, São Paulo) as inscrições são encerradas automaticamente
     GET  /api/inscricoes            -> DESCONTINUADA (410): inscrição e triagem são feitas fora do sistema
     POST /api/inscricoes            -> DESCONTINUADA (410)
     PUT  /api/inscricoes/<INS-...>  -> DESCONTINUADA (410); os dados antigos seguem no banco
@@ -978,8 +978,39 @@ FORMULARIO_INSCRICAO_URL = os.environ.get("FORMULARIO_INSCRICAO_URL") or (
 CONFIG_INSCRICOES_ID = "inscricoes"
 
 
+def _hoje_sp():
+    """Data de hoje (AAAA-MM-DD) no fuso de São Paulo."""
+    try:
+        from zoneinfo import ZoneInfo
+        return _dt.datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%Y-%m-%d")
+    except Exception:  # sem base de fusos no sistema: São Paulo = UTC-3 (sem horário de verão desde 2019)
+        return time.strftime("%Y-%m-%d", time.gmtime(time.time() - 3 * 3600))
+
+
+def _encerrar_vencidas():
+    """Encerramento automático: com a data de encerramento já passada (a partir das 00h00 do dia seguinte,
+    horário de São Paulo), grava 'encerrada' no banco. Idempotente: o filtro garante uma única gravação e
+    uma única linha de auditoria mesmo com vários acessos simultâneos. Pode levantar PyMongoError."""
+    doc = configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID})
+    if not doc or not doc.get("aberta", True):
+        return
+    data = doc.get("data_encerramento")
+    if not data or data >= _hoje_sp():
+        return
+    r = configuracoes_col.update_one(
+        {"_id": CONFIG_INSCRICOES_ID, "aberta": True},
+        {"$set": {"aberta": False, "alterado_em": _agora_br(), "alterado_por": "Encerramento automático"}},
+    )
+    if getattr(r, "matched_count", 1):
+        _registrar_auditoria(
+            {"nome": "Sistema", "role": "sistema"}, "inscrições encerradas",
+            detalhe="Encerramento automático: data de encerramento %s/%s/%s concluída" % (data[8:10], data[5:7], data[0:4]),
+        )
+
+
 def _estado_inscricoes():
     """Devolve o documento de configuração (ou o padrão 'aberta'). Pode levantar PyMongoError."""
+    _encerrar_vencidas()
     doc = configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID})
     if not doc:
         return {"aberta": True, "alterado_em": None, "alterado_por": None, "data_encerramento": None}
@@ -3476,6 +3507,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
             try:
                 atual = _estado_inscricoes()
+                data_final = nova_data if tem_data else atual.get("data_encerramento")
+                if nova and data_final and data_final < _hoje_sp():
+                    self._send_error_json(400, "Para abrir as inscrições, defina uma data de encerramento válida (hoje ou posterior).")
+                    return
                 existe = configuracoes_col.find_one({"_id": CONFIG_INSCRICOES_ID}) is not None
                 if tem_data and existe and atual["aberta"] == nova:
                     # só a data mudou: não altera o estado nem "última alteração"
@@ -4562,8 +4597,20 @@ def provisionar_admin_na_partida():
         print("[admin] não foi possível provisionar a conta de administração: %s" % type(exc).__name__)
 
 
+def _vigia_encerramento():
+    """Confere a cada minuto, mesmo sem ninguém conectado. (A conferência também roda a cada leitura do estado,
+    então o resultado é correto mesmo se o servidor estiver dormindo ou for reiniciado.)"""
+    while True:
+        try:
+            _encerrar_vencidas()
+        except Exception as exc:
+            print("[inscrições] encerramento automático: %s" % type(exc).__name__)
+        time.sleep(60)
+
+
 def main():
     provisionar_admin_na_partida()
+    threading.Thread(target=_vigia_encerramento, name="vigia-encerramento", daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("=" * 60)
     print(" Servidor do Prontuário Eletrônico rodando!")
